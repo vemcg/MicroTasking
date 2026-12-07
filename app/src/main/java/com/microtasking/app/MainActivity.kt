@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Vern McGeorge. All rights reserved.
-// Updated 2026-09-27, after version v0.2.0-88 feature-convergence 2026-09-27
+// Updated 2026-12-06, after version v0.2.0-89 feature-convergence 2026-09-27
 package com.microtasking.app
 
 import android.Manifest
@@ -41,6 +41,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.material3.ButtonDefaults
@@ -57,6 +60,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -353,6 +357,13 @@ fun MicroTaskingApp(
     val syncWaiters = remember { mutableListOf<(Boolean) -> Unit>() }
     var referralErrorMessage by remember { mutableStateOf<String?>(null) }
     var showingReferralMatrixFor by remember { mutableStateOf<String?>(null) }
+    // "Done" on a Sheet-backed task: first the Done for now / Fully complete choice, then (for the
+    // former) the matrix + repeat-interval screen. Keyed by the queued task's id.
+    var showingDoneChoiceFor by remember { mutableStateOf<String?>(null) }
+    var showingDoneForNowFor by remember { mutableStateOf<String?>(null) }
+    // The top bar's "+": creating a brand-new task (written to the Sheet through the pending queue).
+    var showingCreateTask by remember { mutableStateOf(false) }
+    var createTaskError by remember { mutableStateOf<String?>(null) }
     var savedUserTasks by remember { mutableStateOf(userTasks) }
     var savedManagedTasks by remember { mutableStateOf(managedTasks) }
     var savedDeclineCounts by remember { mutableStateOf(declineCounts) }
@@ -524,7 +535,12 @@ fun MicroTaskingApp(
                 val stillQueued = PendingChanges.flushToSheet(context)
                 val sheet = importExternalTasksFromSheet(url)
                 val referred = if (webAppUrlAtStart.isNotBlank() && !sheet.failed) {
-                    WebAppClient.getReferredRowKeys(webAppUrlAtStart)
+                    // Whichever app starts first repairs the whole Sheet (Task IDs, owners); once
+                    // per process is plenty, and a failure just means the next sync tries again.
+                    if (!sheetRepairedThisProcess.get() && WebAppClient.repair(webAppUrlAtStart).isSuccess) {
+                        sheetRepairedThisProcess.set(true)
+                    }
+                    WebAppClient.getSheetState(webAppUrlAtStart)
                 } else null
                 FetchedSheet(stillQueued, sheet, referred)
             }
@@ -569,8 +585,10 @@ fun MicroTaskingApp(
                 // write-back": hiding a column doesn't exclude it from CSV/gviz export, so those
                 // two columns are read via the Web App only) - fold in the referral state that
                 // was read at this same sync boundary, if a Web App URL is configured.
-                fetch.referred?.getOrNull()?.let { referredKeys ->
-                    merged = refreshReferralState(merged, referredKeys + referredDuringSync)
+                fetch.referred?.getOrNull()?.let { state ->
+                    merged = refreshReferralState(
+                        merged, state.referredKeys + referredDuringSync, repeatAtByKey = state.repeatAtByKey
+                    )
                 }
                 // Lay our own unsent writes over what the Sheet just said: a referral still waiting
                 // to reach the Sheet stays referred, instead of being "corrected" back into the pool.
@@ -697,6 +715,132 @@ fun MicroTaskingApp(
         }
         persistTaskQueue(newQueue)
         showingReferralMatrixFor = null
+        startFlush()
+        if (savedSheetUrl.isNotBlank()) runSheetImport(savedSheetUrl)
+    }
+
+    // The bookkeeping every completed task gets (score, streak, completion log), whichever way the
+    // Sheet side of it goes.
+    fun completeTaskLocally(taskId: String) {
+        val newStreak = streak + 1
+        val started = taskQueue.find { it.task.id == taskId }?.startedAtEpochMs
+        val elapsedSeconds = started?.let { (System.currentTimeMillis() - it) / 1000 }
+        DiagnosticLog.log(context, "COMPLETED", "task=$taskId elapsed=${elapsedSeconds ?: "?"}s")
+        persistLastOutcome(TaskLifecycleState.COMPLETED)
+        persistStreak(newStreak)
+        markDayHadCompletion()
+        persistCompletionLog(completionLog + CompletionRecord(System.currentTimeMillis(), newStreak))
+        persistTaskQueue(taskQueue.map { if (it.task.id == taskId) it.complete() else it })
+        scoreEntryToken++
+        showingScore = true
+    }
+
+    // Only a task backed by a Sheet row (it has a task id) with a Web App configured can be
+    // written back; anything else (built-in, hand-added) keeps the plain "Done".
+    fun canWriteBack(task: ManagedTask): Boolean =
+        savedWebAppUrl.isNotBlank() && task.taskId != null && task.id.startsWith("external-")
+
+    /**
+     * "Done for now": the new priority, the repeat date and the owner the user chose
+     * ([sendToActiveTasks]: leave it with MicroTasking, or hand it over) take effect locally at once - the task is held back until its date, and
+     * leaves this app's pool entirely if ActiveTasks now owns it - and the `setRepeat` write is
+     * queued like a referral's. The other app learns from the Sheet at its next sync.
+     */
+    fun submitDoneForNow(taskId: String, importance: Double, urgency: Double, repeat: RepeatChoice?, sendToActiveTasks: Boolean) {
+        val task = taskQueue.find { it.task.id == taskId }?.task ?: return
+        val now = System.currentTimeMillis()
+        val owner = if (sendToActiveTasks) OWNER_ACTIVETASKS else OWNER_MICROTASKING
+        val repeatAt = repeat?.let { repeatAtMicros(now, it.amount, it.unit) }
+        DiagnosticLog.log(
+            context, "DONE_FOR_NOW",
+            "task=$taskId importance=$importance urgency=$urgency owner=$owner repeatAtMicros=${repeatAt ?: "none"}"
+        )
+        PendingChanges.enqueue(
+            context,
+            PendingChange(
+                id = UUID.randomUUID().toString(),
+                operation = PendingChange.OP_SET_REPEAT,
+                taskId = task.taskId,
+                category = task.category,
+                description = task.description,
+                link = task.link,
+                importance = importance.coerceIn(0.0, 1.0),
+                urgency = urgency.coerceIn(0.0, 1.0),
+                queuedAtEpochMs = now,
+                repeatAtMicros = repeatAt,
+                owner = owner
+            )
+        )
+        if (owner == OWNER_ACTIVETASKS) referredDuringSync += referralKeyOf(task)
+        persistManagedTasks(savedManagedTasks.map {
+            if (it.id == taskId) it.copy(repeatAtMicros = repeatAt, referredAt = if (owner == OWNER_ACTIVETASKS) now else null) else it
+        })
+        showingDoneForNowFor = null
+        completeTaskLocally(taskId)
+        startFlush()
+        if (savedSheetUrl.isNotBlank()) runSheetImport(savedSheetUrl)
+    }
+
+    /**
+     * The "+" button: a new task appears in the pool at once (under a client-generated task id) and
+     * its `createTask` write is queued like every other Sheet write. Needs a Web App - without one
+     * there is nowhere to put the row.
+     */
+    fun submitCreateTask(
+        description: String, category: String, importance: Double, urgency: Double,
+        repeatAmountText: String, repeatUnit: RepeatUnit, sendToActiveTasks: Boolean
+    ) {
+        if (savedWebAppUrl.isBlank()) {
+            createTaskError = "No Web App URL is set yet. Add it in Settings (the \"Apps Script Web App URL\" field), then try again."
+            return
+        }
+        val now = System.currentTimeMillis()
+        val owner = if (sendToActiveTasks) OWNER_ACTIVETASKS else OWNER_MICROTASKING
+        val change = PendingChange(
+            id = UUID.randomUUID().toString(),
+            operation = PendingChange.OP_CREATE_TASK,
+            taskId = UUID.randomUUID().toString(),
+            category = category,
+            description = description.trim(),
+            importance = importance.coerceIn(0.0, 1.0),
+            urgency = urgency.coerceIn(0.0, 1.0),
+            queuedAtEpochMs = now,
+            repeatAtMicros = repeatAtForCreate(repeatAmountText, repeatUnit, now),
+            owner = owner
+        )
+        DiagnosticLog.log(context, "TASK_CREATED", "task=${change.taskId} category=$category owner=$owner")
+        PendingChanges.enqueue(context, change)
+        val created = createdTask(change)
+        if (owner == OWNER_ACTIVETASKS) referredDuringSync += referralKeyOf(created)
+        persistManagedTasks(savedManagedTasks + created)
+        createTaskError = null
+        showingCreateTask = false
+        startFlush()
+        if (savedSheetUrl.isNotBlank()) runSheetImport(savedSheetUrl)
+    }
+
+    /** "Fully complete": the task leaves the pool at once and its row's removal is queued. */
+    fun submitFullyComplete(taskId: String) {
+        val task = taskQueue.find { it.task.id == taskId }?.task ?: return
+        DiagnosticLog.log(context, "FULLY_COMPLETED", "task=$taskId category=${task.category}")
+        PendingChanges.enqueue(
+            context,
+            PendingChange(
+                id = UUID.randomUUID().toString(),
+                operation = PendingChange.OP_DELETE_ROW,
+                taskId = task.taskId,
+                category = task.category,
+                description = task.description,
+                importance = 0.0,
+                urgency = 0.0,
+                queuedAtEpochMs = System.currentTimeMillis()
+            )
+        )
+        // A sync whose read predates the delete must not bring the row back (DEFECTS.md item 8).
+        RecentlyRemovedTasks.markRemoved(context, referralKeyOf(task))
+        persistManagedTasks(savedManagedTasks.filterNot { it.id == taskId })
+        showingDoneChoiceFor = null
+        completeTaskLocally(taskId)
         startFlush()
         if (savedSheetUrl.isNotBlank()) runSheetImport(savedSheetUrl)
     }
@@ -892,6 +1036,52 @@ fun MicroTaskingApp(
                 showingScore = false
             }
         )
+    } else if (showingCreateTask) {
+        CreateTaskScreen(
+            // Only tabs that exist in the Sheet can take a row.
+            categories = savedManagedTasks.filter { it.id.startsWith("external-") }.map { it.category }.distinct(),
+            errorMessage = createTaskError,
+            onCreate = ::submitCreateTask,
+            onCancel = {
+                showingCreateTask = false
+                createTaskError = null
+            }
+        )
+    } else if (showingDoneChoiceFor != null) {
+        val choiceTask = taskQueue.find { it.task.id == showingDoneChoiceFor }?.task
+        if (choiceTask == null) {
+            showingDoneChoiceFor = null
+        } else {
+            DoneChoiceScreen(
+                task = choiceTask,
+                onDoneForNow = {
+                    showingDoneForNowFor = choiceTask.id
+                    showingDoneChoiceFor = null
+                },
+                onFullyComplete = { submitFullyComplete(choiceTask.id) },
+                onCancel = { showingDoneChoiceFor = null }
+            )
+        }
+    } else if (showingDoneForNowFor != null) {
+        val doneTask = taskQueue.find { it.task.id == showingDoneForNowFor }?.task
+        if (doneTask == null) {
+            showingDoneForNowFor = null
+        } else {
+            EisenhowerReferralScreen(
+                task = doneTask,
+                submitting = false,
+                errorMessage = null,
+                title = "Done for now",
+                confirmLabel = "Done",
+                instructions = "Where does this task fall now? Tap the matrix, choose when you'd like to see " +
+                    "it again (or leave that blank) and which app should own it, then tap Done.",
+                showRepeat = true,
+                onConfirm = { importance, urgency, repeat, sendToActiveTasks ->
+                    submitDoneForNow(doneTask.id, importance, urgency, repeat, sendToActiveTasks)
+                },
+                onCancel = { showingDoneForNowFor = null }
+            )
+        }
     } else if (showingReferralMatrixFor != null) {
         val referredTask = taskQueue.find { it.task.id == showingReferralMatrixFor }?.task
         if (referredTask == null) {
@@ -905,7 +1095,7 @@ fun MicroTaskingApp(
                 // to wait on any more (see submitReferral).
                 submitting = false,
                 errorMessage = referralErrorMessage,
-                onConfirm = { importance, urgency -> submitReferral(referredTask.id, importance, urgency) },
+                onConfirm = { importance, urgency, _, _ -> submitReferral(referredTask.id, importance, urgency) },
                 onCancel = {
                     showingReferralMatrixFor = null
                     referralErrorMessage = null
@@ -946,22 +1136,18 @@ fun MicroTaskingApp(
                 scoreEntryToken++
                 showingScore = true
             },
+            onAddTask = {
+                createTaskError = null
+                showingCreateTask = true
+            },
             onStart = { taskId ->
                 DiagnosticLog.log(context, "STARTED", "task=$taskId")
                 persistTaskQueue(taskQueue.map { if (it.task.id == taskId) it.start() else it })
             },
             onComplete = { taskId ->
-                val newStreak = streak + 1
-                val started = taskQueue.find { it.task.id == taskId }?.startedAtEpochMs
-                val elapsedSeconds = started?.let { (System.currentTimeMillis() - it) / 1000 }
-                DiagnosticLog.log(context, "COMPLETED", "task=$taskId elapsed=${elapsedSeconds ?: "?"}s")
-                persistLastOutcome(TaskLifecycleState.COMPLETED)
-                persistStreak(newStreak)
-                markDayHadCompletion()
-                persistCompletionLog(completionLog + CompletionRecord(System.currentTimeMillis(), newStreak))
-                persistTaskQueue(taskQueue.map { if (it.task.id == taskId) it.complete() else it })
-                scoreEntryToken++
-                showingScore = true
+                val task = taskQueue.find { it.task.id == taskId }?.task
+                if (task != null && canWriteBack(task)) showingDoneChoiceFor = taskId
+                else completeTaskLocally(taskId)
             },
             onAbandon = { taskId ->
                 DiagnosticLog.log(context, "ABANDONED", "task=$taskId")
@@ -1021,8 +1207,11 @@ private class FetchedSheet(
     val stillQueued: Int,
     val sheet: SheetImportResult,
     /** The referred-row keys from the Web App; null when no Web App is configured (or the Sheet read itself failed). */
-    val referred: Result<Set<String>>?
+    val referred: Result<SheetState>?
 )
+
+/** Set once this process has had the script repair the Sheet (see runSheetImport). */
+private val sheetRepairedThisProcess = java.util.concurrent.atomic.AtomicBoolean(false)
 
 /** A rough H:MM:SS for a non-negative countdown; clamps negatives to 0:00:00. */
 fun formatCountdown(millis: Long): String {
@@ -1055,6 +1244,7 @@ fun TaskPromptScreen(
     onForceDispatch: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenScore: () -> Unit,
+    onAddTask: () -> Unit,
     onBackgroundPromptsChanged: (Boolean) -> Unit,
     onStart: (String) -> Unit,
     onComplete: (String) -> Unit,
@@ -1069,7 +1259,9 @@ fun TaskPromptScreen(
         TopAppBar(
             title = { Text("MicroTasking") },
             actions = {
-                Button(onClick = onOpenScore) { Text("Score") }
+                // The Score button is parked for now (ScoreScreen and its plumbing are kept); a round
+                // "+" creates a new task instead.
+                AddTaskButton(onClick = onAddTask)
                 IconButton(onClick = onOpenSettings) {
                     Icon(Icons.Filled.Settings, contentDescription = "Settings")
                 }
@@ -1228,6 +1420,69 @@ private fun ReferButton(modifier: Modifier = Modifier, onClick: () -> Unit) {
 }
 
 /**
+ * The Eisenhower matrix touch surface: a square (the largest that fits [modifier]'s space), centered.
+ * Horizontal position is urgency (left edge = 1.0), vertical is importance (top edge = 1.0); the
+ * touch handlers live on the square itself so [onMarkerChange] receives fractions relative to it.
+ */
+@Composable
+fun EisenhowerMatrixPad(
+    key: Any,
+    marker: Offset?,
+    onMarkerChange: (Offset) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    // The matrix is a square (the largest one that fits the space left over), centered.
+    // The touch handlers live on the square itself so the fractions are relative to it.
+    BoxWithConstraints(
+        modifier = modifier,
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(minOf(maxWidth, maxHeight))
+                .pointerInput(key) {
+                    detectTapGestures { offset ->
+                        onMarkerChange(Offset(
+                            (offset.x / size.width).coerceIn(0f, 1f),
+                            (offset.y / size.height).coerceIn(0f, 1f)
+                        ))
+                    }
+                }
+                .pointerInput(key) {
+                    detectDragGestures { change, _ ->
+                        onMarkerChange(Offset(
+                            (change.position.x / size.width).coerceIn(0f, 1f),
+                            (change.position.y / size.height).coerceIn(0f, 1f)
+                        ))
+                    }
+                }
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val midX = size.width / 2f
+                val midY = size.height / 2f
+                val gridColor = Color.Gray
+                drawRect(color = gridColor, size = size, style = Stroke(width = 2f))
+                drawLine(gridColor, Offset(midX, 0f), Offset(midX, size.height), strokeWidth = 2f)
+                drawLine(gridColor, Offset(0f, midY), Offset(size.width, midY), strokeWidth = 2f)
+                marker?.let { fraction ->
+                    drawCircle(
+                        color = Color.Red,
+                        radius = 18f,
+                        center = Offset(fraction.x * size.width, fraction.y * size.height)
+                    )
+                }
+            }
+            // Urgency labels sit at the vertical middle of the left/right edges so they
+            // don't crowd the "Important" label at the top center.
+            Text("Urgent", modifier = Modifier.align(Alignment.CenterStart).padding(6.dp), style = MaterialTheme.typography.labelMedium)
+            Text("Not urgent", modifier = Modifier.align(Alignment.CenterEnd).padding(6.dp), style = MaterialTheme.typography.labelMedium)
+            Text("Important", modifier = Modifier.align(Alignment.TopCenter).padding(6.dp), style = MaterialTheme.typography.labelMedium)
+            Text("Not important", modifier = Modifier.align(Alignment.BottomCenter).padding(6.dp), style = MaterialTheme.typography.labelMedium)
+        }
+    }
+}
+
+/**
  * Full-screen Eisenhower-matrix touch capture for "Refer to ActiveTasks" (see SPEC.md "Task referral
  * to ActiveTasks"). Records the *precise* touch position, not just which quadrant it lands in: the
  * matrix box's horizontal position maps to urgency (left edge = 1.0, right edge = 0.0) and
@@ -1243,14 +1498,24 @@ fun EisenhowerReferralScreen(
     task: ManagedTask,
     submitting: Boolean,
     errorMessage: String?,
-    onConfirm: (importance: Double, urgency: Double) -> Unit,
-    onCancel: () -> Unit
+    onConfirm: (importance: Double, urgency: Double, repeat: RepeatChoice?, sendToActiveTasks: Boolean) -> Unit,
+    onCancel: () -> Unit,
+    title: String = "Refer to ActiveTasks",
+    confirmLabel: String = "Confirm",
+    instructions: String = "Tap where this task falls on the matrix, then Confirm. Exact position matters, " +
+        "not just the quadrant.",
+    // "Done for now" also asks when to see the task again.
+    showRepeat: Boolean = false
 ) {
     var markerFraction by remember(task.id) { mutableStateOf<Offset?>(null) }
+    var repeatAmount by remember(task.id) { mutableStateOf("") }
+    var repeatUnit by remember(task.id) { mutableStateOf(RepeatUnit.DAYS) }
+    // "Done for now" only: leave the task with MicroTasking (default) or send it to ActiveTasks.
+    var sendToActiveTasks by remember(task.id) { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
-            title = { Text("Refer to ActiveTasks") },
+            title = { Text(title) },
             navigationIcon = {
                 IconButton(onClick = onCancel) {
                     Icon(Icons.Filled.ArrowBack, contentDescription = "Cancel")
@@ -1266,60 +1531,31 @@ fun EisenhowerReferralScreen(
         ) {
             Text(task.description, style = MaterialTheme.typography.headlineSmall)
             Text(
-                "Tap where this task falls on the matrix, then Confirm. Exact position matters, " +
-                    "not just the quadrant.",
+                instructions,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            // The matrix is a square (the largest one that fits the space left over), centered.
-            // The touch handlers live on the square itself so the fractions are relative to it.
-            BoxWithConstraints(
-                modifier = Modifier.fillMaxWidth().weight(1f),
-                contentAlignment = Alignment.Center
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(minOf(maxWidth, maxHeight))
-                        .pointerInput(task.id) {
-                            detectTapGestures { offset ->
-                                markerFraction = Offset(
-                                    (offset.x / size.width).coerceIn(0f, 1f),
-                                    (offset.y / size.height).coerceIn(0f, 1f)
-                                )
-                            }
-                        }
-                        .pointerInput(task.id) {
-                            detectDragGestures { change, _ ->
-                                markerFraction = Offset(
-                                    (change.position.x / size.width).coerceIn(0f, 1f),
-                                    (change.position.y / size.height).coerceIn(0f, 1f)
-                                )
-                            }
-                        }
-                ) {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val midX = size.width / 2f
-                        val midY = size.height / 2f
-                        val gridColor = Color.Gray
-                        drawRect(color = gridColor, size = size, style = Stroke(width = 2f))
-                        drawLine(gridColor, Offset(midX, 0f), Offset(midX, size.height), strokeWidth = 2f)
-                        drawLine(gridColor, Offset(0f, midY), Offset(size.width, midY), strokeWidth = 2f)
-                        markerFraction?.let { fraction ->
-                            drawCircle(
-                                color = Color.Red,
-                                radius = 18f,
-                                center = Offset(fraction.x * size.width, fraction.y * size.height)
-                            )
-                        }
-                    }
-                    // Urgency labels sit at the vertical middle of the left/right edges so they
-                    // don't crowd the "Important" label at the top center.
-                    Text("Urgent", modifier = Modifier.align(Alignment.CenterStart).padding(6.dp), style = MaterialTheme.typography.labelMedium)
-                    Text("Not urgent", modifier = Modifier.align(Alignment.CenterEnd).padding(6.dp), style = MaterialTheme.typography.labelMedium)
-                    Text("Important", modifier = Modifier.align(Alignment.TopCenter).padding(6.dp), style = MaterialTheme.typography.labelMedium)
-                    Text("Not important", modifier = Modifier.align(Alignment.BottomCenter).padding(6.dp), style = MaterialTheme.typography.labelMedium)
-                }
+            EisenhowerMatrixPad(
+                key = task.id,
+                marker = markerFraction,
+                onMarkerChange = { markerFraction = it },
+                modifier = Modifier.fillMaxWidth().weight(1f)
+            )
+
+            if (showRepeat) {
+                RepeatIntervalPicker(
+                    amountText = repeatAmount,
+                    onAmountChange = { repeatAmount = it },
+                    unit = repeatUnit,
+                    onUnitChange = { repeatUnit = it }
+                )
+                OwnerChoicePicker(
+                    currentOwner = OWNER_MICROTASKING,
+                    otherOwner = OWNER_ACTIVETASKS,
+                    sendToOther = sendToActiveTasks,
+                    onSendToOtherChange = { sendToActiveTasks = it }
+                )
             }
 
             if (errorMessage != null) {
@@ -1337,12 +1573,184 @@ fun EisenhowerReferralScreen(
                         val fraction = markerFraction ?: return@Button
                         val importance = (1.0 - fraction.y).toDouble()
                         val urgency = (1.0 - fraction.x).toDouble()
-                        onConfirm(importance, urgency)
+                        onConfirm(
+                            importance, urgency,
+                            if (showRepeat) repeatChoiceOf(repeatAmount, repeatUnit) else null,
+                            showRepeat && sendToActiveTasks
+                        )
                     }
                 ) {
-                    Text(if (submitting) "Referring…" else "Confirm")
+                    Text(if (submitting) "Referring…" else confirmLabel)
                 }
             }
+        }
+    }
+}
+
+/** The top bar's round "+" (primary-green circle, white plus), same look as ActiveTasks's. */
+@Composable
+private fun AddTaskButton(onClick: () -> Unit) {
+    Surface(
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.primary,
+        contentColor = MaterialTheme.colorScheme.onPrimary,
+        modifier = Modifier.padding(horizontal = 8.dp).size(40.dp)
+    ) {
+        Box(
+            modifier = Modifier.fillMaxSize().clickable(role = Role.Button, onClick = onClick),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Filled.Add, contentDescription = "Create task")
+        }
+    }
+}
+
+/**
+ * Creates a task: its name, the Sheet tab (category) it goes in, where it falls on the matrix
+ * (starts in the middle), who owns it, and when to see it (defaults to 0 days = today).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CreateTaskScreen(
+    categories: List<String>,
+    errorMessage: String?,
+    onCreate: (
+        description: String, category: String, importance: Double, urgency: Double,
+        repeatAmountText: String, repeatUnit: RepeatUnit, sendToActiveTasks: Boolean
+    ) -> Unit,
+    onCancel: () -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    var category by remember { mutableStateOf(categories.firstOrNull()) }
+    var marker by remember { mutableStateOf<Offset?>(Offset(0.5f, 0.5f)) }
+    var repeatAmount by remember { mutableStateOf("0") }
+    var repeatUnit by remember { mutableStateOf(RepeatUnit.DAYS) }
+    var sendToActiveTasks by remember { mutableStateOf(false) }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        TopAppBar(
+            title = { Text("New task") },
+            navigationIcon = {
+                IconButton(onClick = onCancel) {
+                    Icon(Icons.Filled.ArrowBack, contentDescription = "Cancel")
+                }
+            }
+        )
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("Task name") },
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (categories.isEmpty()) {
+                Text(
+                    "No Sheet tabs yet - connect your Google Sheet in Settings first.",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            } else {
+                Text("Category (Sheet tab)", style = MaterialTheme.typography.titleSmall)
+                categories.forEach { option ->
+                    if (option == category) {
+                        Button(modifier = Modifier.fillMaxWidth(), onClick = { category = option }) { Text(option) }
+                    } else {
+                        OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { category = option }) { Text(option) }
+                    }
+                }
+            }
+            Text(
+                "Tap where this task falls on the matrix.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            EisenhowerMatrixPad(
+                key = "create-task",
+                marker = marker,
+                onMarkerChange = { marker = it },
+                modifier = Modifier.fillMaxWidth().height(320.dp)
+            )
+            OwnerChoicePicker(
+                currentOwner = OWNER_MICROTASKING,
+                otherOwner = OWNER_ACTIVETASKS,
+                sendToOther = sendToActiveTasks,
+                onSendToOtherChange = { sendToActiveTasks = it }
+            )
+            RepeatIntervalPicker(
+                amountText = repeatAmount,
+                onAmountChange = { repeatAmount = it },
+                unit = repeatUnit,
+                onUnitChange = { repeatUnit = it }
+            )
+            Text(
+                "0 means today; leave it blank for no repeat date.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (errorMessage != null) {
+                Text(errorMessage, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp).navigationBarsPadding()
+        ) {
+            OutlinedButton(modifier = Modifier.weight(1f), onClick = onCancel) { Text("Cancel") }
+            Button(
+                modifier = Modifier.weight(1f),
+                enabled = name.isNotBlank() && category != null && marker != null,
+                onClick = {
+                    val fraction = marker ?: return@Button
+                    onCreate(
+                        name, category ?: return@Button,
+                        (1.0 - fraction.y).toDouble(), (1.0 - fraction.x).toDouble(),
+                        repeatAmount, repeatUnit, sendToActiveTasks
+                    )
+                }
+            ) { Text("Create") }
+        }
+    }
+}
+
+/** "Done" on a Sheet-backed task: finished for good (the row is removed), or only for now (re-rate + repeat date). */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DoneChoiceScreen(
+    task: ManagedTask,
+    onDoneForNow: () -> Unit,
+    onFullyComplete: () -> Unit,
+    onCancel: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        TopAppBar(
+            title = { Text("Done") },
+            navigationIcon = {
+                IconButton(onClick = onCancel) {
+                    Icon(Icons.Filled.ArrowBack, contentDescription = "Cancel")
+                }
+            }
+        )
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(task.description, style = MaterialTheme.typography.headlineSmall)
+            Text(
+                "Done for now lets you re-rate the task and choose when you'd like to see it again. " +
+                    "Fully complete removes it from your Sheet for good.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Button(modifier = Modifier.fillMaxWidth(), onClick = onDoneForNow) { Text("Done for now…") }
+            Button(modifier = Modifier.fillMaxWidth(), onClick = onFullyComplete) { Text("Fully complete (remove task)") }
+            OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = onCancel) { Text("Cancel") }
         }
     }
 }

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Vern McGeorge. All rights reserved.
-// Updated 2026-09-25, after version v0.2.0-84 main 2026-09-25
+// Updated 2026-12-06, after version v0.2.0-89 feature-convergence 2026-09-27
 package com.microtasking.app
 
 import android.content.Context
@@ -55,12 +55,15 @@ fun pacingSettingsChanged(
 fun eligiblePromptTasks(
     managedTasks: List<ManagedTask>,
     legacyUserTasks: List<UserTask>,
-    selectedCategories: Set<String>
+    selectedCategories: Set<String>,
+    nowEpochMs: Long = System.currentTimeMillis()
 ): List<ManagedTask> {
     val managedEligibleTasks = managedTasks
         .filter { task ->
             task.enabled && !task.temporarilyUnavailable && !task.neverSuggest &&
-                task.referredAt == null && task.category in selectedCategories
+                task.referredAt == null && task.category in selectedCategories &&
+                // "Done for now" with a repeat date: held back until local midnight of that day.
+                isDueNow(task.repeatAtMicros, nowEpochMs)
         }
     val legacyEligibleTasks = legacyUserTasks
         .filter { it.enabled && it.category in selectedCategories }

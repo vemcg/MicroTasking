@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Vern McGeorge. All rights reserved.
-// Updated 2026-09-24, after version v0.2.0-81 main 2026-09-24
+// Updated 2026-12-06, after version v0.2.0-89 feature-convergence 2026-09-27
 package com.microtasking.app
 
 import android.content.Context
@@ -27,10 +27,20 @@ data class PendingChange(
     val importance: Double,
     val urgency: Double,
     /** When the user took the action (not when it finally reached the Sheet) - also the time stamped on its cross-app message. */
-    val queuedAtEpochMs: Long
+    val queuedAtEpochMs: Long,
+    /** [OP_SET_REPEAT] only: when the task may be prompted again (microseconds since the epoch), null = no repeat date. */
+    val repeatAtMicros: Long? = null,
+    /** [OP_SET_REPEAT] only: which app owns the task afterwards (the user's choice on "Done for now"). */
+    val owner: String? = null
 ) {
     companion object {
         const val OP_SET_PRIORITY = "setPriority"
+        /** "Done for now": new priority + repeat date + owner. */
+        const val OP_SET_REPEAT = "setRepeat"
+        /** "Fully complete": removes the row. */
+        const val OP_DELETE_ROW = "deleteRow"
+        /** The "+" button: appends a new row (client-generated [taskId]) to the tab named [category]. */
+        const val OP_CREATE_TASK = "createTask"
     }
 }
 
@@ -50,12 +60,32 @@ enum class SendOutcome {
 fun PendingChange.matches(task: ManagedTask): Boolean =
     sameRow(taskId, category, description, task.taskId, task.category, task.description)
 
-/** Adds [change], replacing an older unsent change for the same row and operation (the newer one wins). */
+/**
+ * Adds [change], replacing an older unsent change for the same row and operation (the newer one
+ * wins). A "Done for now" also supersedes an unsent referral for the row, and a "Fully complete"
+ * supersedes everything else unsent for it (the row is going away).
+ */
 fun enqueuePending(existing: List<PendingChange>, change: PendingChange): List<PendingChange> =
     existing.filterNot {
-        it.operation == change.operation &&
-            sameRow(it.taskId, it.category, it.description, change.taskId, change.category, change.description)
+        sameRow(it.taskId, it.category, it.description, change.taskId, change.category, change.description) && (
+            it.operation == change.operation ||
+                change.operation == PendingChange.OP_DELETE_ROW ||
+                (change.operation == PendingChange.OP_SET_REPEAT && it.operation == PendingChange.OP_SET_PRIORITY)
+            )
     } + change
+
+/** The pool entry for a task created here, shown (and prompted, unless held) before its row reaches the Sheet. */
+fun createdTask(creation: PendingChange): ManagedTask = ManagedTask(
+    id = "external-${creation.taskId}",
+    description = creation.description,
+    category = creation.category,
+    durationMinutes = 5,
+    builtIn = false,
+    referredAt = if (creation.owner == OWNER_ACTIVETASKS) creation.queuedAtEpochMs else null,
+    taskId = creation.taskId,
+    link = creation.link,
+    repeatAtMicros = creation.repeatAtMicros
+)
 
 /**
  * Lays unsent changes over a task list that was just rebuilt from the Sheet: a task whose referral
@@ -63,12 +93,29 @@ fun enqueuePending(existing: List<PendingChange>, change: PendingChange): List<P
  * into the pool by the very next sync, which would read the Sheet without it).
  */
 fun applyPendingOverlay(tasks: List<ManagedTask>, pending: List<PendingChange>): List<ManagedTask> {
-    val referrals = pending.filter { it.operation == PendingChange.OP_SET_PRIORITY }
-    if (referrals.isEmpty()) return tasks
-    return tasks.map { task ->
-        if (task.referredAt != null) return@map task
-        val waiting = referrals.firstOrNull { it.matches(task) } ?: return@map task
-        task.copy(referredAt = waiting.queuedAtEpochMs)
+    if (pending.isEmpty()) return tasks
+    // A task created here whose row hasn't reached the Sheet yet isn't in the imported list at all.
+    val knownTaskIds = tasks.mapNotNull { it.taskId }.toSet()
+    val unsentCreations = pending
+        .filter { it.operation == PendingChange.OP_CREATE_TASK && it.taskId != null && it.taskId !in knownTaskIds }
+        .map { creation -> createdTask(creation) }
+    return (tasks + unsentCreations).mapNotNull { task ->
+        // Oldest first, so the newest unsent change for the row has the last word.
+        val waiting = pending.filter { it.matches(task) }.sortedBy { it.queuedAtEpochMs }
+        var result: ManagedTask? = task
+        for (change in waiting) {
+            val current = result ?: break
+            result = when (change.operation) {
+                PendingChange.OP_DELETE_ROW -> null
+                PendingChange.OP_CREATE_TASK -> current
+                PendingChange.OP_SET_REPEAT -> current.copy(
+                    repeatAtMicros = change.repeatAtMicros,
+                    referredAt = if (change.owner == OWNER_ACTIVETASKS) (current.referredAt ?: change.queuedAtEpochMs) else null
+                )
+                else -> if (current.referredAt != null) current else current.copy(referredAt = change.queuedAtEpochMs)
+            }
+        }
+        result
     }
 }
 
@@ -85,7 +132,9 @@ fun readPendingChanges(json: String): List<PendingChange> = runCatching {
             link = entry.optString("link", ""),
             importance = entry.getDouble("importance"),
             urgency = entry.getDouble("urgency"),
-            queuedAtEpochMs = entry.getLong("queuedAtEpochMs")
+            queuedAtEpochMs = entry.getLong("queuedAtEpochMs"),
+            repeatAtMicros = if (entry.has("repeatAtMicros") && !entry.isNull("repeatAtMicros")) entry.getLong("repeatAtMicros") else null,
+            owner = if (entry.has("owner") && !entry.isNull("owner")) entry.getString("owner") else null
         )
     }
 }.getOrDefault(emptyList())
@@ -102,9 +151,39 @@ fun writePendingChanges(changes: List<PendingChange>): String = JSONArray().appl
             put("importance", change.importance)
             put("urgency", change.urgency)
             put("queuedAtEpochMs", change.queuedAtEpochMs)
+            put("repeatAtMicros", change.repeatAtMicros ?: JSONObject.NULL)
+            put("owner", change.owner ?: JSONObject.NULL)
         })
     }
 }.toString()
+
+/**
+ * One queued change as its Web App call. The new operations are addressed by task id alone, so one
+ * queued for a row that has none can never succeed and is dropped as "row not found".
+ */
+fun sendToSheet(webAppUrl: String, change: PendingChange): Result<Unit> = when (change.operation) {
+    PendingChange.OP_SET_REPEAT ->
+        if (change.taskId == null) Result.failure(WebAppException("No row with that task id", rowNotFound = true))
+        else WebAppClient.setRepeat(
+            webAppUrl, change.taskId, change.importance, change.urgency, change.repeatAtMicros,
+            change.owner ?: OWNER_MICROTASKING
+        )
+    PendingChange.OP_DELETE_ROW ->
+        if (change.taskId == null) Result.failure(WebAppException("No row with that task id", rowNotFound = true))
+        else WebAppClient.deleteRow(webAppUrl, change.taskId)
+    PendingChange.OP_CREATE_TASK ->
+        if (change.taskId == null) Result.failure(WebAppException("A taskId is required", rowNotFound = true))
+        else WebAppClient.createTask(
+            webAppUrl, change.taskId, change.category, change.description, change.importance, change.urgency,
+            change.repeatAtMicros, change.owner ?: OWNER_MICROTASKING
+        ).recoverCatching { error ->
+            // Already there from an earlier attempt whose answer never made it back: that is success.
+            if (error is WebAppException && error.code == "duplicate_task_id") Unit else throw error
+        }
+    else -> WebAppClient.setPriority(
+        webAppUrl, change.category, change.description, change.importance, change.urgency, change.taskId
+    )
+}
 
 /**
  * The persisted queue itself (SharedPreferences, so it survives the app being killed) and the flush
@@ -171,14 +250,16 @@ object PendingChanges {
     fun flushToSheet(context: Context): Int {
         val webAppUrl = TaskDelivery.prefs(context).getString("web_app_url", "") ?: ""
         if (webAppUrl.isBlank()) return count(context)
-        return flush(context, sheetSender(webAppUrl)) { change -> sendReferredEvent(context, change) }
+        return flush(context, sheetSender(webAppUrl)) { change ->
+            // Only a referral is announced to ActiveTasks: its own sync picks up everything else
+            // (done-for-now ownership/repeat changes, removals) from the Sheet.
+            if (change.operation == PendingChange.OP_SET_PRIORITY) sendReferredEvent(context, change)
+        }
     }
 
     /** Turns a Web App call into a [SendOutcome] - split out of [flushToSheet] so the classification is one obvious place. */
     fun sheetSender(webAppUrl: String): (PendingChange) -> SendOutcome = { change ->
-        WebAppClient.setPriority(
-            webAppUrl, change.category, change.description, change.importance, change.urgency, change.taskId
-        ).fold(
+        sendToSheet(webAppUrl, change).fold(
             onSuccess = { SendOutcome.SUCCESS },
             onFailure = { error ->
                 if (error is WebAppException && error.rowNotFound) SendOutcome.ROW_NOT_FOUND else SendOutcome.RETRY

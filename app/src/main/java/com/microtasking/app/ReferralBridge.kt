@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Vern McGeorge. All rights reserved.
-// Updated 2026-09-24, after version v0.2.0-81 main 2026-09-24
+// Updated 2026-12-06, after version v0.2.0-89 feature-convergence 2026-09-27
 package com.microtasking.app
 
 import org.json.JSONArray
@@ -36,7 +36,7 @@ fun parseSetupQr(scannedText: String): SetupQrPayload {
  * (or its tab) doesn't exist in the Sheet any more" - a definitive answer, not a transient failure
  * (see [isRowNotFound]); a queued write that gets it is dropped instead of retried forever.
  */
-class WebAppException(message: String, val rowNotFound: Boolean) : Exception(message)
+class WebAppException(message: String, val rowNotFound: Boolean, val code: String? = null) : Exception(message)
 
 /**
  * Classifies an `ok:false` Web App answer as "row/tab not found". The v2 contract carries a `code`
@@ -47,6 +47,26 @@ class WebAppException(message: String, val rowNotFound: Boolean) : Exception(mes
 fun isRowNotFound(code: String?, message: String): Boolean =
     code == "no_such_row" || code == "no_such_tab" ||
         message.startsWith("No row ") || message.startsWith("No tab named ")
+
+/**
+ * What a sync learns from the Sheet beyond the CSV: [referredKeys] are the rows ActiveTasks owns
+ * (keyed like [referralKeyOf]), [repeatAtByKey] every row that carries a repeat date.
+ */
+data class SheetState(val referredKeys: Set<String>, val repeatAtByKey: Map<String, Long>)
+
+/** Parses `getTasks` rows (`owner`, `repeatAtMicros`, `taskId`, ...) - split out so it is unit-testable. */
+fun parseSheetState(rows: JSONArray): SheetState {
+    val referred = mutableSetOf<String>()
+    val repeatAt = mutableMapOf<String, Long>()
+    for (i in 0 until rows.length()) {
+        val row = rows.getJSONObject(i)
+        val taskId = if (row.has("taskId") && !row.isNull("taskId")) row.getString("taskId") else null
+        val key = taskId ?: WebAppClient.rowKey(row.getString("category"), row.getString("description"))
+        if (row.optString("owner") == OWNER_ACTIVETASKS) referred += key
+        if (row.has("repeatAtMicros") && !row.isNull("repeatAtMicros")) repeatAt[key] = row.getLong("repeatAtMicros")
+    }
+    return SheetState(referred, repeatAt)
+}
 
 /**
  * Client for the per-user Apps Script Web App (see SPEC.md "Sheet connection & API (Apps Script
@@ -113,13 +133,14 @@ object WebAppClient {
         ).map { }
 
     /**
-     * Fetches every row currently carrying a non-empty Importance or Urgency, as row-identity
-     * keys (see [rowKey]) - call only at existing sync boundaries (manual refresh + periodic
-     * background sync), never from `TaskDelivery.tick`/selection, which must stay a fast
-     * local-only read. Feed the result to [refreshReferralState].
+     * Reads every described row's owner and repeat date (`getTasks`) - call only at existing sync
+     * boundaries (manual refresh + periodic background sync), never from `TaskDelivery.tick`/
+     * selection, which must stay a fast local-only read. A row owned by ActiveTasks is "referred"
+     * (keys feed [refreshReferralState]); a row with a repeat date reports it in [SheetState.repeatAtByKey].
+     * A script too old to know `getTasks` answers `ok:false`, which surfaces as a failed sync.
      */
-    fun getReferredRowKeys(webAppUrl: String): Result<Set<String>> = runCatching {
-        val connection = (URL(appendQuery(webAppUrl, "action=getPriorities")).openConnection() as HttpURLConnection).apply {
+    fun getSheetState(webAppUrl: String): Result<SheetState> = runCatching {
+        val connection = (URL(appendQuery(webAppUrl, "action=getTasks")).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = CONNECT_TIMEOUT_MS
             readTimeout = READ_TIMEOUT_MS
@@ -129,19 +150,65 @@ object WebAppClient {
         if (!json.optBoolean("ok", false)) {
             error(json.optString("error", "Web App returned ok=false"))
         }
-        val rows = json.optJSONArray("rows") ?: JSONArray()
-        buildSet {
-            for (i in 0 until rows.length()) {
-                val row = rows.getJSONObject(i)
-                // DEV (sheet-surrogate-keys): prefer the row's taskId when the script reports one
-                // (matches TaskPool.refreshReferralState's own preference on the local side); a
-                // row from a sheet not yet repaired to have task ids reports it as JSON null, so
-                // this falls back to the legacy text-based key exactly as before.
-                val taskId = if (row.has("taskId") && !row.isNull("taskId")) row.getString("taskId") else null
-                add(taskId ?: rowKey(row.getString("category"), row.getString("description")))
-            }
-        }
+        parseSheetState(json.optJSONArray("rows") ?: JSONArray())
     }
+
+    /**
+     * "Done for now" (`setRepeat`): the task's new priority plus when to see it again
+     * ([repeatAtMicros] null = no repeat date), with [owner] the user's choice of which
+     * app the task belongs to from now on. Addressed by [taskId] alone.
+     */
+    fun setRepeat(
+        webAppUrl: String, taskId: String, importance: Double, urgency: Double, repeatAtMicros: Long?, owner: String
+    ): Result<Unit> =
+        post(
+            webAppUrl,
+            JSONObject().apply {
+                put("action", "setRepeat")
+                put("taskId", taskId)
+                put("importance", importance.coerceIn(0.0, 1.0))
+                put("urgency", urgency.coerceIn(0.0, 1.0))
+                put("repeatAtMicros", repeatAtMicros ?: JSONObject.NULL)
+                put("owner", owner)
+            }
+        ).map { }
+
+    /**
+     * Creates a brand-new task row in the tab named [category]. [taskId] is generated by the caller
+     * (so the task can be shown at once and the write retried safely): the script answers
+     * `duplicate_task_id` if it already has a row with that id, which a retry treats as success.
+     */
+    fun createTask(
+        webAppUrl: String, taskId: String, category: String, description: String,
+        importance: Double, urgency: Double, repeatAtMicros: Long?, owner: String
+    ): Result<Unit> =
+        post(
+            webAppUrl,
+            JSONObject().apply {
+                put("action", "createTask")
+                put("taskId", taskId)
+                put("category", category)
+                put("description", description)
+                put("importance", importance.coerceIn(0.0, 1.0))
+                put("urgency", urgency.coerceIn(0.0, 1.0))
+                put("repeatAtMicros", repeatAtMicros ?: JSONObject.NULL)
+                put("owner", owner)
+            }
+        ).map { }
+
+    /** "Fully complete": removes the task's row from the Sheet, addressed by [taskId] alone. */
+    fun deleteRow(webAppUrl: String, taskId: String): Result<Unit> =
+        post(webAppUrl, JSONObject().apply {
+            put("action", "deleteRow")
+            put("taskId", taskId)
+        }).map { }
+
+    /**
+     * Asks the script to run its repair pass over every tab - Task IDs assigned or de-duplicated,
+     * every row claimed by an owner. Sent once per app start; whichever app runs first fixes the sheet.
+     */
+    fun repair(webAppUrl: String): Result<Unit> =
+        post(webAppUrl, JSONObject().apply { put("action", "repair") }).map { }
 
     /**
      * Blank/non-http(s) URLs would otherwise surface as `MalformedURLException: no protocol: `,
@@ -180,7 +247,7 @@ object WebAppClient {
         if (!json.optBoolean("ok", false)) {
             val message = json.optString("error", "Web App returned ok=false")
             val code = if (json.has("code") && !json.isNull("code")) json.getString("code") else null
-            throw WebAppException(message, rowNotFound = isRowNotFound(code, message))
+            throw WebAppException(message, rowNotFound = isRowNotFound(code, message), code = code)
         }
         json
     }

@@ -355,6 +355,7 @@ function applyCategoryTabHeader_(sheet) {
   ensurePlainTextDescriptions_(sheet);
   ensureReferralColumns_(sheet);
   ensureTaskIds_(sheet);
+  ensureOwnerColumns_(sheet);
   ensureCategoryId_(sheet);
 }
 
@@ -449,6 +450,73 @@ function ensureTaskIds_(sheet) {
 }
 
 /**
+ * Task ownership + repeat date (SPEC.md "Ownership and repeat date"): hidden, warning-protected
+ * columns G ("Owner") and H ("Repeat At").
+ *   - G holds OWNER_MICROTASKING or OWNER_ACTIVETASKS: which app the task belongs to. A blank cell
+ *     is claimed here by the one existing rule - importance/urgency set means ActiveTasks, else
+ *     MicroTasking - so after a repair pass no described row is unowned. An explicit value is never
+ *     overwritten by that rule.
+ *   - H holds the earliest moment the task may be shown again, as a plain number of microseconds
+ *     since the epoch (the apps write local midnight of the chosen day), or blank for "no repeat".
+ *     Number format "0" so Sheets never renders ~1.8e15 in scientific notation.
+ * Idempotent, safe to re-run any time, never touches a row that has no description yet.
+ */
+function ensureOwnerColumns_(sheet) {
+  sheet.getRange("G1").setValue("Owner");
+  sheet.getRange("H1").setValue("Repeat At");
+  sheet.getRange("G1:H1").setFontWeight("bold").setHorizontalAlignment("center");
+  if (!sheet.isColumnHiddenByUser(7)) sheet.hideColumns(7);
+  if (!sheet.isColumnHiddenByUser(8)) sheet.hideColumns(8);
+  sheet.getRange("H2:H").setNumberFormat("0");
+
+  var range = sheet.getRange("G2:H");
+  var alreadyProtected = sheet.getProtections(SpreadsheetApp.ProtectionType.RANGE).some(function (p) {
+    return p.getRange().getA1Notation() === range.getA1Notation();
+  });
+  if (!alreadyProtected) {
+    range.protect()
+      .setDescription("MicroTasking/ActiveTasks owner + repeat date - edit via the apps, not by hand")
+      .setWarningOnly(true);
+  }
+
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return;
+  var count = lastRow - 1;
+  var descriptions = sheet.getRange(2, 2, count, 1).getValues();
+  var priorities = sheet.getRange(2, 4, count, 2).getValues();
+  var owners = sheet.getRange(2, 7, count, 1).getValues();
+  var changed = false;
+  for (var i = 0; i < count; i++) {
+    if (String(descriptions[i][0]).trim().length === 0) continue;
+    if (String(owners[i][0]).trim() !== "") continue;
+    owners[i][0] = ownerByRule_(priorities[i][0], priorities[i][1]);
+    changed = true;
+  }
+  if (changed) sheet.getRange(2, 7, count, 1).setValues(owners);
+}
+
+var OWNER_MICROTASKING = "MicroTasking";
+var OWNER_ACTIVETASKS = "ActiveTasks";
+
+/** The ownership rule for an unclaimed row: has importance or urgency -> ActiveTasks, else MicroTasking. */
+function ownerByRule_(importance, urgency) {
+  return (importance === "" && urgency === "") ? OWNER_MICROTASKING : OWNER_ACTIVETASKS;
+}
+
+/** The row's owner: the stored value when it is one of the two names, else what the rule says. */
+function effectiveOwner_(stored, importance, urgency) {
+  var value = String(stored).trim();
+  return (value === OWNER_MICROTASKING || value === OWNER_ACTIVETASKS) ? value : ownerByRule_(importance, urgency);
+}
+
+/** Repeat At cell -> number of microseconds, or null when blank/not a number. */
+function repeatMicros_(cell) {
+  if (cell === "" || cell === null) return null;
+  var n = Number(cell);
+  return isFinite(n) ? n : null;
+}
+
+/**
  * DEV (sheet-surrogate-keys): the TAB's own persistent id, as opposed to ensureTaskIds_'s per-row
  * ids - stored as Sheet-level Developer Metadata rather than a cell. Metadata isn't shown
  * anywhere in the Sheets UI and can't be pasted over, which fits "the tab's own identity" better
@@ -502,6 +570,7 @@ function repairSheet_() {
       ensurePlainTextDescriptions_(sheet);
       ensureReferralColumns_(sheet);
       ensureTaskIds_(sheet);
+      ensureOwnerColumns_(sheet);
       ensureCategoryId_(sheet);
       return;
     }
@@ -567,6 +636,7 @@ function selfTestTaskIdLookup_() {
   var taskId = testRow.taskId;
   var original = sheet.getRange(row, 4, 1, 2).getValues()[0]; // [importance, urgency], "" if blank
   var wasBlank = original[0] === "" && original[1] === "";
+  var originalOwnerRepeat = sheet.getRange(row, 7, 1, 2).getValues()[0]; // setPriority claims the row, so restore these too
   var results = [];
 
   function callDoPost(body) {
@@ -594,6 +664,7 @@ function selfTestTaskIdLookup_() {
   } else {
     callDoPost({ action: "setPriority", taskId: taskId, importance: Number(original[0]), urgency: Number(original[1]) });
   }
+  sheet.getRange(row, 7, 1, 2).setValues([originalOwnerRepeat]);
   var afterRestore = sheet.getRange(row, 4, 1, 2).getValues()[0];
   var restoreOk = wasBlank
     ? (afterRestore[0] === "" && afterRestore[1] === "")
@@ -735,6 +806,7 @@ function onSheetEdit_(e) {
     }
     // DEV (sheet-surrogate-keys): a brand-new row just got its checkbox above - give it a task id too.
     ensureTaskIds_(sheet);
+    ensureOwnerColumns_(sheet);
   }
 
   // DEV (sheet-surrogate-keys): a paste that reached the hidden Task ID column (e.g. a whole-row
@@ -744,6 +816,7 @@ function onSheetEdit_(e) {
   // Idempotent, so it's harmless to also fire right after the branch above already ran.
   if (range.getLastColumn() >= 6) {
     ensureTaskIds_(sheet);
+    ensureOwnerColumns_(sheet);
   }
 }
 
@@ -786,14 +859,20 @@ function addRowCheckbox_(sheet, row) {
 
 /**
  * GET ?action=getPriorities -> {"ok":true,"rows":[{"category","categoryId","description","taskId",
- * "importance","urgency"}, ...]}. `taskId`/`categoryId` are null on a row/tab that predates
- * ensureTaskIds_/ensureCategoryId_ and hasn't been repaired yet (DEV, sheet-surrogate-keys).
+ * "owner","repeatAtMicros","importance","urgency"}, ...]} - only rows with an importance or urgency.
+ * GET ?action=getTasks -> same row shape for EVERY described row (importance/urgency null when
+ * blank): what MicroTasking uses to learn each row's owner and repeat date.
+ * `owner` is always "MicroTasking" or "ActiveTasks" (a blank cell is resolved by the ownership rule,
+ * see effectiveOwner_); `repeatAtMicros` is a number of microseconds since the epoch or null.
+ * `taskId`/`categoryId` are null on a row/tab not yet repaired (the apps run the "repair" action
+ * first, so in practice every row has one).
  */
 function doGet(e) {
   var action = e && e.parameter && e.parameter.action;
-  if (action !== "getPriorities") {
+  if (action !== "getPriorities" && action !== "getTasks") {
     return jsonResponse_({ ok: false, error: "Unknown or missing action" });
   }
+  var all = action === "getTasks";
   try {
     var rows = [];
     var ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -801,9 +880,7 @@ function doGet(e) {
       if (sheet.getName() === "README") return;
       var lastRow = sheet.getLastRow();
       if (lastRow < 2) return;
-      // B..F, not just B..E, so taskId (F) rides along with the existing importance/urgency read
-      // in the same round trip (DEV, sheet-surrogate-keys).
-      var values = sheet.getRange(2, 2, lastRow - 1, 5).getValues(); // B..F
+      var values = sheet.getRange(2, 2, lastRow - 1, 7).getValues(); // B..H
       var categoryId = categoryId_(sheet);
       for (var i = 0; i < values.length; i++) {
         var description = String(values[i][0]).trim();
@@ -811,14 +888,17 @@ function doGet(e) {
         var urgency = values[i][3];
         var taskId = String(values[i][4]).trim();
         if (!description) continue;
-        if (importance === "" && urgency === "") continue;
+        var hasPriority = !(importance === "" && urgency === "");
+        if (!all && !hasPriority) continue;
         rows.push({
           category: sheet.getName(),
           categoryId: categoryId,
           description: description,
           taskId: taskId || null,
-          importance: importance === "" ? 0 : Number(importance),
-          urgency: urgency === "" ? 0 : Number(urgency)
+          owner: effectiveOwner_(values[i][5], importance, urgency),
+          repeatAtMicros: repeatMicros_(values[i][6]),
+          importance: importance === "" ? (all ? null : 0) : Number(importance),
+          urgency: urgency === "" ? (all ? null : 0) : Number(urgency)
         });
       }
     });
@@ -829,41 +909,87 @@ function doGet(e) {
 }
 
 /**
- * POST body (JSON): {"action": "setPriority"|"clearPriority"|"deleteRow", "category", "description",
- * "taskId"?, ...}
- *  - setPriority: also "importance" (number 0-1), "urgency" (number 0-1). Written by MicroTasking
- *    on referral, and by ActiveTasks on re-triage.
- *  - clearPriority: blanks D/E for that row. ActiveTasks's "Complete (for now)".
- *  - deleteRow: removes the row entirely. ActiveTasks's "Fully complete".
- *  - "taskId" (DEV, sheet-surrogate-keys): optional. When present, the row is found by
- *    findRowByTaskId_ (scans every tab) and "category"/"description" are ignored entirely for
- *    lookup purposes - so a rename or a move to a different tab since the caller last synced
- *    doesn't matter. Omitted (every caller today), it's the unchanged legacy path:
- *    findRowByDescription_ within the named tab.
+ * POST body (JSON): {"action", "taskId", ...}. Every row action is addressed by `taskId` ALONE -
+ * never by tab or row number, and never by description text; a "category" sent along is an advisory
+ * hint that is ignored (the row is found in whichever tab it is in, see findRowByTaskId_). A call
+ * without a taskId, or with one no row carries, writes nothing.
+ *  - setPriority: "importance", "urgency" (0-1). Claims the row for ActiveTasks (referral,
+ *    activation, re-triage). When the row was owned by MicroTasking, any repeat date it carried is
+ *    cleared, since the user is now explicitly working it.
+ *  - setRepeat: "repeatAtMicros" (number, or null to clear), optionally with "importance" and
+ *    "urgency" (ActiveTasks's "Complete for now": new priority + when to see it again; the row
+ *    stays/becomes ActiveTasks's). An optional "owner" ("MicroTasking"/"ActiveTasks") is honored
+ *    when present, with or without priority values. Without it: priority values -> ActiveTasks;
+ *    no priority values -> ownership left alone except that a blank owner is claimed by the rule.
+ *  - clearPriority: blanks importance/urgency/repeat and hands the row to MicroTasking.
+ *  - deleteRow: removes the row entirely ("Fully complete").
+ *  - createTask: appends a brand-new row to the end of the tab named "category" - checkbox checked,
+ *    "description" (and optional "link") as plain text, "importance"/"urgency" (numbers 0-1, or
+ *    null/omitted for none), the CALLER-GENERATED "taskId" as the row's Task ID, "owner"
+ *    ("MicroTasking"/"ActiveTasks") and "repeatAtMicros" (number or null). Returns {"ok":true}.
+ *    The caller picks the id so it can show the task at once and retry safely offline: if the id is
+ *    already on any row the answer is {"ok":false,"code":"duplicate_task_id"} and nothing is written
+ *    (callers treat that as "already created"). Other codes: no_such_tab, missing_task_id,
+ *    missing_description, bad_owner. This is the one action that finds its tab by name.
+ *  - repair: runs the whole repair pass (headers, Task IDs, owner/repeat columns) on every tab. Each
+ *    app sends it once when it starts, so whichever runs first fixes every row.
+ * Errors: {"ok":false,"error","code"} - code "missing_task_id" or "no_such_row" (error text for the
+ * latter is the long-standing "No row with that task id").
+ * The whole call runs under the script lock so two apps writing at once are applied one at a time.
  */
 function doPost(e) {
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+  } catch (lockErr) {
+    return jsonResponse_({ ok: false, error: "Sheet is busy, try again", code: "busy" });
+  }
   try {
     var body = JSON.parse(e.postData.contents);
-    var sheet, row;
 
-    if (body.taskId) {
-      var located = findRowByTaskId_(String(body.taskId).trim());
-      if (!located) return jsonResponse_({ ok: false, error: "No row with that task id" });
-      sheet = located.sheet;
-      row = located.row;
-    } else {
-      sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(body.category);
-      if (!sheet) return jsonResponse_({ ok: false, error: "No tab named \"" + body.category + "\"" });
-      row = findRowByDescription_(sheet, body.description);
-      if (row === -1) return jsonResponse_({ ok: false, error: "No row matching that description" });
+    if (body.action === "repair") {
+      var tabs = repairAllTabs_();
+      return jsonResponse_({ ok: true, tabs: tabs });
     }
 
+    var taskId = body.taskId ? String(body.taskId).trim() : "";
+    if (!taskId) return jsonResponse_({ ok: false, error: "A taskId is required", code: "missing_task_id" });
+
+    if (body.action === "createTask") return createTask_(body, taskId);
+
+    var located = findRowByTaskId_(taskId);
+    if (!located) return jsonResponse_({ ok: false, error: "No row with that task id", code: "no_such_row" });
+    var sheet = located.sheet;
+    var row = located.row;
+
     switch (body.action) {
-      case "setPriority":
+      case "setPriority": {
+        var current = sheet.getRange(row, 4, 1, 5).getValues()[0]; // D..H
+        var wasOwner = effectiveOwner_(current[3], current[0], current[1]);
         sheet.getRange(row, 4, 1, 2).setValues([[Number(body.importance), Number(body.urgency)]]);
+        sheet.getRange(row, 7).setValue(OWNER_ACTIVETASKS);
+        if (wasOwner !== OWNER_ACTIVETASKS) sheet.getRange(row, 8).setValue("");
         break;
+      }
+      case "setRepeat": {
+        var hasPriority = body.importance !== undefined && body.importance !== null &&
+          body.urgency !== undefined && body.urgency !== null;
+        var requestedOwner = (body.owner === OWNER_MICROTASKING || body.owner === OWNER_ACTIVETASKS) ? body.owner : null;
+        if (hasPriority) {
+          sheet.getRange(row, 4, 1, 2).setValues([[Number(body.importance), Number(body.urgency)]]);
+          sheet.getRange(row, 7).setValue(requestedOwner || OWNER_ACTIVETASKS);
+        } else {
+          var cells = sheet.getRange(row, 4, 1, 4).getValues()[0]; // D..G
+          sheet.getRange(row, 7).setValue(requestedOwner || effectiveOwner_(cells[3], cells[0], cells[1]));
+        }
+        var micros = body.repeatAtMicros;
+        sheet.getRange(row, 8).setValue(micros === null || micros === undefined ? "" : Number(micros));
+        break;
+      }
       case "clearPriority":
         sheet.getRange(row, 4, 1, 2).setValues([["", ""]]);
+        sheet.getRange(row, 7).setValue(OWNER_MICROTASKING);
+        sheet.getRange(row, 8).setValue("");
         break;
       case "deleteRow":
         sheet.deleteRow(row);
@@ -874,18 +1000,72 @@ function doPost(e) {
     return jsonResponse_({ ok: true });
   } catch (err) {
     return jsonResponse_({ ok: false, error: String(err) });
+  } finally {
+    lock.releaseLock();
   }
 }
 
-/** Row index (1-based) of the first row in `sheet` whose column B matches `description`, or -1. */
-function findRowByDescription_(sheet, description) {
-  var lastRow = sheet.getLastRow();
-  if (lastRow < 2) return -1;
-  var values = sheet.getRange(2, 2, lastRow - 1, 1).getValues();
-  for (var i = 0; i < values.length; i++) {
-    if (String(values[i][0]).trim() === description) return i + 2;
+/** createTask (see doPost): validates, refuses a duplicate id, appends the row. Runs under doPost's lock. */
+function createTask_(body, taskId) {
+  var description = body.description === undefined || body.description === null ? "" : String(body.description).trim();
+  if (!description) return jsonResponse_({ ok: false, error: "A description is required", code: "missing_description" });
+  var owner = String(body.owner);
+  if (owner !== OWNER_MICROTASKING && owner !== OWNER_ACTIVETASKS) {
+    return jsonResponse_({ ok: false, error: "owner must be MicroTasking or ActiveTasks", code: "bad_owner" });
   }
-  return -1;
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(String(body.category));
+  if (!sheet || sheet.getName() === "README") {
+    return jsonResponse_({ ok: false, error: "No tab named \"" + body.category + "\"", code: "no_such_tab" });
+  }
+  if (findRowByTaskId_(taskId)) {
+    return jsonResponse_({ ok: false, error: "That task id is already on a row", code: "duplicate_task_id" });
+  }
+  if (String(sheet.getRange("B1").getValue()).trim() !== "Description") applyCategoryTabHeader_(sheet);
+
+  var row = Math.max(sheet.getLastRow(), 1) + 1;
+  // Plain text first, so a description like "=1+1" is stored literally (B and C are text-formatted
+  // for the whole column already; this also covers a tab that predates that).
+  sheet.getRange(row, 2, 1, 2).setNumberFormat("@");
+  var link = body.link === undefined || body.link === null ? "" : String(body.link);
+  var hasPriority = body.importance !== undefined && body.importance !== null &&
+    body.urgency !== undefined && body.urgency !== null;
+  var micros = body.repeatAtMicros === undefined || body.repeatAtMicros === null ? "" : Number(body.repeatAtMicros);
+  sheet.getRange(row, 1).insertCheckboxes();
+  sheet.getRange(row, 1).setValue(true);
+  sheet.getRange(row, 2, 1, 2).setValues([[description, link]]);
+  sheet.getRange(row, 4, 1, 5).setValues([[
+    hasPriority ? Number(body.importance) : "",
+    hasPriority ? Number(body.urgency) : "",
+    taskId,
+    owner,
+    micros
+  ]]);
+  return jsonResponse_({ ok: true });
+}
+
+/**
+ * The repair pass behind both the menu's "Repair headers & triggers" and the apps' startup
+ * "repair" call: every non-README tab gets its header (if missing), plain-text description columns,
+ * the Importance/Urgency, Task ID and Owner/Repeat columns, and its categoryId. Task IDs are
+ * assigned where missing and re-minted where duplicated; every described row ends up owned.
+ * Returns the number of tabs processed.
+ */
+function repairAllTabs_() {
+  var count = 0;
+  SpreadsheetApp.getActiveSpreadsheet().getSheets().forEach(function (sheet) {
+    if (sheet.getName() === "README") return;
+    if (String(sheet.getRange("B1").getValue()).trim() !== "Description") {
+      applyCategoryTabHeader_(sheet);
+    } else {
+      ensurePlainTextDescriptions_(sheet);
+      ensureReferralColumns_(sheet);
+      ensureTaskIds_(sheet);
+      ensureOwnerColumns_(sheet);
+      ensureCategoryId_(sheet);
+    }
+    count++;
+  });
+  return count;
 }
 
 /**

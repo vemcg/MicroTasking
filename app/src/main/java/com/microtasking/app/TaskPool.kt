@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Vern McGeorge. All rights reserved.
-// Updated 2026-09-24, after version v0.2.0-81 main 2026-09-24
+// Updated 2026-12-06, after version v0.2.0-89 feature-convergence 2026-09-27
 package com.microtasking.app
 
 import android.content.Context
@@ -37,7 +37,11 @@ data class ManagedTask(
     val taskId: String? = null,
     // The Sheet row's optional link (column C). Read from the Sheet on every sync; carried so the
     // "referred" cross-app message (see TaskEvents.kt) can hand ActiveTasks the real link.
-    val link: String = ""
+    val link: String = "",
+    // Earliest moment this task may be prompted again, microseconds since the epoch at local
+    // midnight (see RepeatInterval.kt); null = no repeat date. Set by "Done for now" and read back
+    // from the Sheet's hidden Repeat At column at every sync - see refreshReferralState.
+    val repeatAtMicros: Long? = null
 )
 
 /**
@@ -148,6 +152,7 @@ private fun managedTaskToJson(task: ManagedTask): JSONObject = JSONObject().appl
     put("referredAt", task.referredAt ?: JSONObject.NULL)
     put("taskId", task.taskId ?: JSONObject.NULL)
     put("link", task.link)
+    put("repeatAtMicros", task.repeatAtMicros ?: JSONObject.NULL)
 }
 
 private fun managedTaskFromJson(task: JSONObject): ManagedTask = ManagedTask(
@@ -165,7 +170,8 @@ private fun managedTaskFromJson(task: JSONObject): ManagedTask = ManagedTask(
     // DEV (sheet-surrogate-keys): same absent-on-an-older-build tolerance as referredAt above.
     taskId = if (task.has("taskId") && !task.isNull("taskId")) task.getString("taskId") else null,
     // Absent on an entry persisted by a build older than this field.
-    link = task.optString("link", "")
+    link = task.optString("link", ""),
+    repeatAtMicros = if (task.has("repeatAtMicros") && !task.isNull("repeatAtMicros")) task.getLong("repeatAtMicros") else null
 )
 
 fun readManagedTasks(json: String): List<ManagedTask> = runCatching {
@@ -227,7 +233,8 @@ fun mergeImportedManagedTasks(
         task.copy(
             neverSuggest = prior.neverSuggest,
             temporarilyUnavailable = prior.temporarilyUnavailable,
-            referredAt = prior.referredAt
+            referredAt = prior.referredAt,
+            repeatAtMicros = prior.repeatAtMicros
         )
     }
     return (reconciled + existing.filter { task ->
@@ -260,14 +267,18 @@ fun mergeImportedManagedTasks(
 fun refreshReferralState(
     tasks: List<ManagedTask>,
     referredRowKeys: Set<String>,
-    now: Long = System.currentTimeMillis()
+    now: Long = System.currentTimeMillis(),
+    repeatAtByKey: Map<String, Long>? = null
 ): List<ManagedTask> = tasks.map { task ->
     val key = referralKeyOf(task)
-    when {
+    val withReferral = when {
         key !in referredRowKeys -> if (task.referredAt != null) task.copy(referredAt = null) else task
         task.referredAt != null -> task
         else -> task.copy(referredAt = now)
     }
+    // [repeatAtByKey] is the Sheet's whole Repeat At column, so it is authoritative: a task with no
+    // entry has no repeat date any more. null = the caller didn't read it (older script) - leave alone.
+    if (repeatAtByKey == null) withReferral else withReferral.copy(repeatAtMicros = repeatAtByKey[key])
 }
 
 private fun JSONObject.optNullableLong(key: String): Long? =

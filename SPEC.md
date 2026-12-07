@@ -615,6 +615,34 @@ shows up in the other app within seconds instead of waiting for a Sheet read.
   verified on a device (both apps, signed with the shared key, installed on one device, are needed
   to exercise the broadcast).
 
+## Ownership and repeat date (specified 2026-12-06, built on branch `feature-convergence`)
+
+Two more hidden, protected Sheet columns, written only by the apps (and the script's repair pass): **G
+Owner** (`MicroTasking` or `ActiveTasks`) and **H Repeat At** (microseconds since the epoch, blank =
+none). Shared with ActiveTasks - see its SPEC.md; the wire contract below is identical in both.
+
+- **Owner.** Which app the task belongs to. A blank owner is claimed by the existing rule (importance
+  or urgency set = ActiveTasks, else MicroTasking); the script's `repair` action - sent once per app
+  start by whichever app runs first - assigns every row a Task ID (unique across all tabs) and an
+  owner. A referral or activation claims ActiveTasks explicitly. Ownership is never inferred
+  from the matrix: when completing for now the user **chooses** whether the task stays with the app
+  it is in or goes to the other one (MicroTasking's screen defaults to "Keep with MicroTasking").
+  Moving a task from ActiveTasks back to MicroTasking is done the same way, from ActiveTasks's
+  Complete (for now) dialog.
+- **Repeat At.** The earliest moment the task may be shown again: local **midnight at the start of
+  the due day** (completed at 2 PM with "in a week" = back from 00:00 that day), stored as
+  microseconds since the epoch. Held back = excluded from `eligiblePromptTasks` until
+  `now >= repeatAt` (`isDueNow`); an ActiveTasks-owned task is likewise hidden there until due. The
+  sync reads the whole column (`getTasks`), so the Sheet is authoritative.
+- **Done on a Sheet-backed task** (has a task id, Web App configured; otherwise the plain Done is
+  unchanged) asks: **Done for now** - re-rate on the matrix and optionally give an interval in
+  days / weeks / calendar months (blank = no wait) - or **Fully complete**, which removes the row.
+  Done for now queues `setRepeat` (importance, urgency, repeatAtMicros, owner); Fully complete
+  queues `deleteRow`. Both are addressed by **task id only**, never tab/row/description, and take
+  effect locally at once through the pending-changes queue.
+- **No cross-app event** for either: ActiveTasks learns at its next sync (events remain only for
+  referrals).
+
 ## Versioning
 - Version string shape: **`major.minor.feature-build`**, e.g. `0.1.8-2`.
   - `major.minor.feature` (`versionBase`, e.g. `0.1.8`) is bumped by hand in
