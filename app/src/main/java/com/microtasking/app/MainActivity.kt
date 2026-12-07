@@ -60,7 +60,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -1587,21 +1587,11 @@ fun EisenhowerReferralScreen(
     }
 }
 
-/** The top bar's round "+" (primary-green circle, white plus), same look as ActiveTasks's. */
+/** The top bar's "+": the same icon button ActiveTasks uses for Find Task (circle-plus, primary green). */
 @Composable
 private fun AddTaskButton(onClick: () -> Unit) {
-    Surface(
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.primary,
-        contentColor = MaterialTheme.colorScheme.onPrimary,
-        modifier = Modifier.padding(horizontal = 8.dp).size(40.dp)
-    ) {
-        Box(
-            modifier = Modifier.fillMaxSize().clickable(role = Role.Button, onClick = onClick),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.Filled.Add, contentDescription = "Create task")
-        }
+    IconButton(onClick = onClick) {
+        Icon(Icons.Filled.AddCircle, contentDescription = "Create task", tint = MaterialTheme.colorScheme.primary)
     }
 }
 
